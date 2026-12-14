@@ -28,6 +28,10 @@ const shardIndex = parseInt(getArg('shard', '0'), 10);
 const totalShards = parseInt(getArg('shards', '19'), 10);
 const jpegQuality = parseInt(process.env.JPEG_QUALITY || '92', 10);
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // ---------------------------------------------------------------------------
 // Lightweight Local Static File Server for Puppeteer
 // ---------------------------------------------------------------------------
@@ -61,9 +65,51 @@ function startStaticServer(rootDir) {
 }
 
 // ---------------------------------------------------------------------------
+// TTS Helper with Retries, Backoff & Voice/Offline Fallback
+// ---------------------------------------------------------------------------
+async function synthesizeLineWithRetry(text, outPath) {
+  const voices = [
+    { voice: 'en-US-AndrewNeural', rate: '-3%', pitch: '-1Hz' },
+    { voice: 'en-US-AndrewNeural', rate: '+0%', pitch: '+0Hz' },
+    { voice: 'en-US-GuyNeural', rate: '-2%', pitch: '+0Hz' },
+    { voice: 'en-US-AriaNeural', rate: '-2%', pitch: '+0Hz' }
+  ];
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const cfg = voices[Math.min(attempt, voices.length - 1)];
+    try {
+      execFileSync(
+        'edge-tts',
+        [
+          '--voice', cfg.voice,
+          '--rate=' + cfg.rate,
+          '--pitch=' + cfg.pitch,
+          '--text', text,
+          '--write-media', outPath
+        ],
+        { stdio: 'inherit' }
+      );
+      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 500) {
+        return;
+      }
+    } catch (err) {
+      const waitMs = 1500 * (attempt + 1);
+      console.warn(`[Audio] edge-tts attempt ${attempt + 1} failed (${cfg.voice}). Retrying in ${waitMs}ms...`);
+      await sleep(waitMs);
+    }
+  }
+
+  // Last-resort offline fallback using espeak-ng if Microsoft blocks runner IP
+  console.warn('[Audio] Falling back to offline espeak-ng synthesis for line...');
+  const wavFallback = outPath.replace(/\.mp3$/, '.wav');
+  execFileSync('espeak-ng', ['-v', 'en-us', '-s', '160', '-w', wavFallback, text], { stdio: 'inherit' });
+  execFileSync('ffmpeg', ['-y', '-i', wavFallback, '-codec:a', 'libmp3lame', '-qscale:a', '2', outPath], { stdio: 'inherit' });
+}
+
+// ---------------------------------------------------------------------------
 // Mode 1: Audio Generation (edge-tts Neural Voice + Multi-Layered Foley/UI SFX)
 // ---------------------------------------------------------------------------
-function generateAudio() {
+async function generateAudio() {
   console.log('[Audio] Synthesizing neural voiceover + multi-layered medical foley/UI SFX...');
 
   const lines = [
@@ -80,23 +126,16 @@ function generateAudio() {
   const voiceInputs = [];
   const filterParts = [];
 
-  lines.forEach((line, idx) => {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
     const mp3Path = path.join(BUILD_DIR, `line_${idx}.mp3`);
-    execFileSync(
-      'edge-tts',
-      [
-        '--voice', 'en-US-AndrewNeural',
-        '--rate=-3%',
-        '--pitch=-1Hz',
-        '--text', line.text,
-        '--write-media', mp3Path
-      ],
-      { stdio: 'inherit' }
-    );
+    await synthesizeLineWithRetry(line.text, mp3Path);
+    await sleep(600); // Pace WebSocket connections to avoid Edge TTS rate limiting
+
     voiceInputs.push('-i', mp3Path);
     const delayMs = Math.round(line.start * 1000);
     filterParts.push(`[${idx}:a]adelay=${delayMs}|${delayMs},volume=1.35[v${idx}]`);
-  });
+  }
 
   const voiceMixLabels = lines.map((_, idx) => `[v${idx}]`).join('');
   const voiceTrackPath = path.join(BUILD_DIR, 'narration_mix.wav');
@@ -372,7 +411,7 @@ function assembleFinalVideo() {
 (async () => {
   try {
     if (isAudioOnly) {
-      generateAudio();
+      await generateAudio();
     } else if (isAssemble) {
       assembleFinalVideo();
     } else {
