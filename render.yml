@@ -1,0 +1,128 @@
+name: Render Pill Esophagitis 3D Explainer MP4
+
+# Parallel chunked render: 19 video runners (~95 frames each = 1,800 frames total)
+# + 1 dedicated neural TTS & multi-layered foley audio runner = 20 concurrent jobs.
+# Final job stitches segments with stream copy (-c copy) and muxes master audio.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+env:
+  SHARDS: 19
+  RENDER_MSAA: 0
+  JPEG_QUALITY: 92
+
+jobs:
+  render-shard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package.json
+
+      - name: Cache Puppeteer Chrome
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/puppeteer
+          key: puppeteer-${{ runner.os }}-${{ hashFiles('package.json') }}
+
+      - name: Install FFmpeg + Chrome runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-liberation fonts-dejavu-core \
+            libnss3 libatk-bridge2.0-0t64 libcups2t64 libxkbcommon0 libxcomposite1 libxdamage1 \
+            libxrandr2 libgbm1 libasound2t64 libpango-1.0-0 libcairo2
+
+      - name: Install npm dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Render shard ${{ matrix.shard }}
+        run: node render.js --shard=${{ matrix.shard }} --shards=${{ env.SHARDS }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: segment-${{ matrix.shard }}
+          path: build/segment_*.mp4
+          if-no-files-found: error
+          retention-days: 1
+
+  audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg + Python edge-tts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          pip install --quiet edge-tts
+
+      - name: Synthesize neural narration + foley + medical UI SFX
+        run: node render.js --audio-only
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: master-audio
+          path: build/master_audio.wav
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    needs: [render-shard, audio]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: segment-*
+          path: build
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: master-audio
+          path: build
+
+      - name: Stitch segments + mux master audio (stream copy)
+        run: node render.js --assemble
+
+      - name: Verify final MP4 streams
+        run: ffprobe -v error -show_entries format=duration,size:stream=codec_name,width,height,r_frame_rate -of default=noprint_wrappers=1 output.mp4
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pill-esophagitis-explainer-mp4
+          path: output.mp4
+          if-no-files-found: error
+          retention-days: 30

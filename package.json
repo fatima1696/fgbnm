@@ -1,0 +1,13 @@
+{
+  "name": "pill-esophagitis-3d-explainer",
+  "version": "1.0.0",
+  "description": "Deterministic Three.js + Canvas 2D 30s 9:16 medical science explainer rendered in parallel shards via GitHub Actions",
+  "main": "render.js",
+  "scripts": {
+    "render:local": "node render.js --audio-only && node render.js --shard=0 --shards=1 && node render.js --assemble"
+  },
+  "dependencies": {
+    "puppeteer": "^23.11.1",
+    "three": "^0.170.0"
+  }
+}
