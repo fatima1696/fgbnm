@@ -240,4 +240,146 @@ async function renderShard(shard, shards) {
   const paddedShard = String(shard).padStart(2, '0');
   const segmentPath = path.join(BUILD_DIR, `segment_${paddedShard}.mp4`);
 
-  console.log(
+  console.log(`[Shard ${paddedShard}/${shards}] Rendering frames ${startFrame}..${endFrame - 1} (${frameCount} frames)`);
+
+  const { server, port } = await startStaticServer(__dirname);
+  const browser = await puppeteer.launch({
+    headless: 'new',
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--use-gl=angle',
+      '--use-angle=swiftshader',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+      '--disable-dev-shm-usage'
+    ]
+  });
+
+  try {
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1080, height: 1920, deviceScaleFactor: 1 });
+    await page.goto(`http://127.0.0.1:${port}/index.html`, { waitUntil: 'networkidle0' });
+    await page.waitForFunction('window.__SCENE_READY__ === true', { timeout: 60000 });
+
+    const ffmpeg = spawn(
+      'ffmpeg',
+      [
+        '-y',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-framerate', String(FPS),
+        '-i', '-',
+        '-c:v', 'libx264',
+        '-preset', 'medium',
+        '-crf', '18',
+        '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        segmentPath
+      ],
+      { stdio: ['pipe', 'inherit', 'inherit'] }
+    );
+
+    const qualityFloat = jpegQuality / 100;
+
+    for (let f = startFrame; f < endFrame; f++) {
+      const t = f / FPS;
+      const base64Data = await page.evaluate((timeSec, q) => {
+        window.renderFrame(timeSec);
+        const canvas = document.getElementById('compositeCanvas');
+        const dataUrl = canvas.toDataURL('image/jpeg', q);
+        return dataUrl.slice(dataUrl.indexOf(',') + 1);
+      }, t, qualityFloat);
+
+      const buf = Buffer.from(base64Data, 'base64');
+      if (!ffmpeg.stdin.write(buf)) {
+        await new Promise((resolve) => ffmpeg.stdin.once('drain', resolve));
+      }
+    }
+
+    ffmpeg.stdin.end();
+    await new Promise((resolve, reject) => {
+      ffmpeg.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`FFmpeg exited with code ${code}`));
+      });
+    });
+
+    console.log(`[Shard ${paddedShard}] Completed: ${segmentPath}`);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 3: Stream-Copy Concatenation + Audio Mux
+// ---------------------------------------------------------------------------
+function assembleFinalVideo() {
+  console.log('[Assemble] Concatenating segments and muxing master audio...');
+  const files = fs
+    .readdirSync(BUILD_DIR)
+    .filter((f) => /^segment_\d+\.mp4$/.test(f))
+    .sort();
+
+  if (files.length === 0) {
+    throw new Error('No segment_*.mp4 files found in build/');
+  }
+
+  const concatListPath = path.join(BUILD_DIR, 'concat_list.txt');
+  const concatContent = files.map((f) => `file '${path.join(BUILD_DIR, f)}'`).join('\n');
+  fs.writeFileSync(concatListPath, concatContent, 'utf8');
+
+  const stitchedVideoPath = path.join(BUILD_DIR, 'stitched_video.mp4');
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', concatListPath,
+      '-c', 'copy',
+      stitchedVideoPath
+    ],
+    { stdio: 'inherit' }
+  );
+
+  const masterAudioPath = path.join(BUILD_DIR, 'master_audio.wav');
+  const outputPath = path.join(__dirname, 'output.mp4');
+
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i', stitchedVideoPath,
+      '-i', masterAudioPath,
+      '-c:v', 'copy',
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-shortest',
+      '-movflags', '+faststart',
+      outputPath
+    ],
+    { stdio: 'inherit' }
+  );
+
+  console.log(`[Assemble] Final video created: ${outputPath}`);
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+(async () => {
+  try {
+    if (isAudioOnly) {
+      generateAudio();
+    } else if (isAssemble) {
+      assembleFinalVideo();
+    } else {
+      await renderShard(shardIndex, totalShards);
+    }
+  } catch (err) {
+    console.error(err);
+    process.exit(1);
+  }
+})();
